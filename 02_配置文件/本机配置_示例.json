@@ -1,0 +1,6 @@
+{
+  "bridge_exe": "05_软件安装包/Bridge程序/codex-bridge-windows-app.exe",
+  "python_exe": "",
+  "bridge_port": 50977,
+  "proxy_port": 50978
+}

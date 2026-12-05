@@ -1,0 +1,33 @@
+# 本机配置与凭据
+/02_配置文件/本机配置.json
+/02_配置文件/隧道密钥.txt
+/02_配置文件/Gemini连接地址.txt
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 软件、依赖与可执行文件
+/04_运行程序/代理依赖/
+/04_运行程序/隧道客户端/
+/05_软件安装包/
+*.zip
+*.7z
+*.exe
+*.msi
+*.dll
+
+# 运行输出与数据
+/运行日志/
+*.log
+*.sqlite
+*.sqlite-*
+*.db
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+Thumbs.db
+Desktop.ini
+.DS_Store
