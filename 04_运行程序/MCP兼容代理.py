@@ -1,112 +1,179 @@
+"""Loopback MCP compatibility relay. Only the configured credential URL is routed."""
 import http.server
 import json
+import logging
 import sys
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).with_name('代理依赖')))
+DEPENDENCIES = Path(__file__).with_name('代理依赖')
+if not (DEPENDENCIES / 'urllib3/__init__.py').is_file():
+    raise SystemExit('缺少私有 urllib3。请选管理菜单 6，或完整解压匹配的运行包。')
+sys.path.insert(0, str(DEPENDENCIES))
 import urllib3
 
-ROOT = Path(__file__).resolve().parent.parent
-CONFIG = json.loads((ROOT / '02_配置文件/本机配置.json').read_text(encoding='utf-8-sig'))
-UPSTREAM = urllib3.HTTPConnectionPool(
-    '127.0.0.1', port=CONFIG['bridge_port'], maxsize=16, retries=False,
-    timeout=urllib3.Timeout(connect=5, read=330),
-)
-(ROOT / '运行日志').mkdir(exist_ok=True)
-LOG = str(ROOT / '运行日志' / 'proxy.log')
-HOP_HEADERS = {'host', 'connection', 'transfer-encoding', 'content-length'}
+from 本机设置 import ROOT, load_settings
+from 事件流 import compatible_event, data_value, events
 
-
-def log(msg):
-    with open(LOG, 'a', encoding='utf-8') as f:
-        f.write(f'[{time.strftime("%H:%M:%S")}] {msg}\n')
+HOP_HEADERS = {'host', 'connection', 'keep-alive', 'proxy-authenticate',
+               'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
+               'content-length'}
+MAX_REQUEST_BYTES = 16 * 1024 * 1024
+LOGGER = logging.getLogger('mcp-proxy')
 
 
 class Proxy(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    server_version = 'MCP-Compatibility'
+    sys_version = ''
+    timeout = 30
+
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionError:
+            # TCP health probes and clients closing a keep-alive socket are
+            # expected; no traceback with request/connection details is needed.
+            LOGGER.info('client_connection_closed')
+
+    def _reject(self, status, message):
+        self.close_connection = True
+        self.send_error(status, message)
+
+    def _allowed(self):
+        if self.path != self.server.endpoint_path:
+            self._reject(404, 'Not found')
+            return False
+        if self.headers.get('Origin') not in (None, self.server.public_origin, 'https://gemini.google.com'):
+            self._reject(403, 'Origin not allowed')
+            return False
+        if self.headers.get('Transfer-Encoding'):
+            self._reject(501, 'Use Content-Length instead of Transfer-Encoding')
+            return False
+        lengths = self.headers.get_all('Content-Length', [])
+        if len(lengths) > 1 or (lengths and (not lengths[0].isascii() or not lengths[0].isdecimal())):
+            self._reject(400, 'Invalid Content-Length')
+            return False
+        if lengths and len(lengths[0]) > 9:
+            self._reject(413, 'JSON request exceeds 16 MiB')
+            return False
+        self.body_length = int(lengths[0]) if lengths else 0
+        if self.body_length > MAX_REQUEST_BYTES:
+            self._reject(413, 'JSON request exceeds 16 MiB')
+            return False
+        if self.command == 'POST' and not lengths:
+            self._reject(411, 'Content-Length required')
+            return False
+        return True
+
+    def handle_expect_100(self):
+        if not self._allowed():
+            return False
+        return super().handle_expect_100()
 
     def _write_chunk(self, data):
         self.wfile.write(f'{len(data):x}\r\n'.encode() + data + b'\r\n')
         self.wfile.flush()
 
     def _relay(self):
-        length = int(self.headers.get('Content-Length', 0) or 0)
-        body = self.rfile.read(length) if length else None
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_HEADERS}
-        rpc = json.loads(body) if self.command == 'POST' and body else None
-        method = rpc.get('method') if isinstance(rpc, dict) else None
-        log(f'{self.command} [path omitted] rpc={method}')
+        if not self._allowed():
+            return
+        if self.command not in ('GET', 'POST', 'DELETE', 'OPTIONS', 'HEAD'):
+            self._reject(405, 'Method not allowed')
+            return
         response = None
         headers_sent = False
         drained = False
+        began = time.monotonic()
+        rpc_kind = 'none'
+        event_count = 0
         try:
-            response = UPSTREAM.urlopen(
+            body = self.rfile.read(self.body_length) if self.body_length else None
+            if body is not None and len(body) != self.body_length:
+                self._reject(400, 'Incomplete request body')
+                return
+            rpc = None
+            if self.command == 'POST':
+                try:
+                    rpc = json.loads(body or b'')
+                except (ValueError, UnicodeError):
+                    self._reject(400, 'Invalid JSON')
+                    return
+                if not isinstance(rpc, dict) or rpc.get('jsonrpc') != '2.0' or not isinstance(rpc.get('method'), str):
+                    self._reject(400, 'Expected a JSON-RPC 2.0 request object')
+                    return
+            method = rpc['method'] if rpc else None
+            rpc_kind = method if method in ('initialize', 'tools/list', 'tools/call') else 'other'
+            # Never log client-provided method strings, URLs, headers or payloads.
+            LOGGER.info('request=%s rpc_kind=%s', self.command, rpc_kind)
+            excluded = HOP_HEADERS | {value.strip().lower() for value in self.headers.get('Connection', '').split(',')}
+            headers = {key: value for key, value in self.headers.items() if key.lower() not in excluded}
+            headers['Accept-Encoding'] = 'identity'
+            response = self.server.upstream.urlopen(
                 self.command, self.path, body=body, headers=headers,
-                preload_content=False, decode_content=False, redirect=False,
+                preload_content=False, decode_content=True, redirect=False,
             )
             content_type = response.headers.get('Content-Type', '')
-            is_sse = content_type.startswith('text/event-stream')
-            initialize_json = method in ('initialize', 'tools/list') and is_sse
-            stream = is_sse and not initialize_json and self.command != 'HEAD'
-            if not stream:
+            is_sse = content_type.split(';')[0].strip().lower() == 'text/event-stream'
+            discovery = method in ('initialize', 'tools/list') and 'id' in rpc and is_sse and response.status == 200
+            stream = is_sse and not discovery and self.command != 'HEAD'
+            if discovery:
+                for lines in events(response):
+                    payload = data_value(lines)
+                    if not payload:
+                        continue
+                    message = json.loads(payload)
+                    if isinstance(message, dict) and message.get('id') == rpc['id']:
+                        data = json.dumps(message, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                        break
+                else:
+                    raise ValueError('Discovery reply missing')
+                drained = response.isclosed()
+                content_type = 'application/json'
+            elif not stream:
                 data = response.read()
                 drained = True
-                if initialize_json:
-                    messages = []
-                    for event in data.decode('utf-8').replace('\r\n', '\n').split('\n\n'):
-                        payload = '\n'.join(line[5:].lstrip(' ') for line in event.splitlines()
-                                            if line.startswith('data:'))
-                        if payload.strip():
-                            messages.append(json.loads(payload))
-                    replies = [message for message in messages if message.get('id') == rpc.get('id')]
-                    if len(replies) != 1:
-                        raise ValueError('Expected exactly one discovery response')
-                    data = json.dumps(replies[0], ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-                    content_type = 'application/json'
             self.send_response(response.status)
+            excluded = HOP_HEADERS | {'content-type', 'content-encoding', 'server', 'date'}
+            excluded |= {value.strip().lower() for value in response.headers.get('Connection', '').split(',')}
+            if discovery or stream:
+                excluded |= {'etag', 'content-md5'}
             for key, value in response.headers.items():
-                if key.lower() not in HOP_HEADERS | {'content-type', 'server', 'date'}:
+                if key.lower() not in excluded:
                     self.send_header(key, value)
             if content_type:
                 self.send_header('Content-Type', content_type)
             if stream:
                 self.send_header('Transfer-Encoding', 'chunked')
+                self.send_header('Cache-Control', 'no-cache, no-transform')
+                self.send_header('X-Accel-Buffering', 'no')
+            elif self.command == 'HEAD':
+                if response.headers.get('Content-Length'):
+                    self.send_header('Content-Length', response.headers['Content-Length'])
             else:
                 self.send_header('Content-Length', str(len(data)))
             self.end_headers()
             headers_sent = True
-            log(f'  -> {response.status} ct={content_type} streaming={stream}')
+            LOGGER.info('status=%s streaming=%s header_seconds=%.3f', response.status, stream, time.monotonic()-began)
             if stream:
-                pending = b''
-                emitted = 0
-                for chunk in response.stream(amt=65536, decode_content=False):
-                    pending = (pending + chunk).replace(b'\r\n', b'\n')
-                    while b'\n\n' in pending:
-                        event, pending = pending.split(b'\n\n', 1)
-                        # Gemini's SSE parser rejects the optional retry field.
-                        lines = [line for line in event.split(b'\n') if not line.startswith(b'retry:')]
-                        event = b'\n'.join(lines)
-                        data_lines = [line[5:].lstrip(b' ') for line in lines if line.startswith(b'data:')]
-                        # Keep event IDs without dispatching an empty JSON message.
-                        if data_lines and not b'\n'.join(data_lines):
-                            event = b'\n'.join(line for line in lines if not line.startswith(b'data:'))
-                        framed = event + b'\n\n'
-                        self._write_chunk(framed)
-                        emitted += len(framed)
+                for lines in events(response):
+                    self._write_chunk(compatible_event(lines))
+                    event_count += 1
                 drained = True
-                if pending:
-                    self._write_chunk(pending)
-                    emitted += len(pending)
                 self.wfile.write(b'0\r\n\r\n')
                 self.wfile.flush()
-                log(f'  stream complete rpc={method} bytes={emitted}')
             elif self.command != 'HEAD':
                 self.wfile.write(data)
-                if response.status >= 400:
-                    log(f'  upstream error status={response.status}')
+            LOGGER.info('request_complete rpc_kind=%s seconds=%.3f events=%s', rpc_kind, time.monotonic()-began, event_count)
         except (urllib3.exceptions.HTTPError, OSError, ValueError) as error:
-            log(f'  -> ERR rpc={method} {type(error).__name__} (details omitted to avoid logging endpoint credentials)')
+            if isinstance(error,ConnectionError):
+                LOGGER.info('client_disconnected rpc_kind=%s seconds=%.3f', rpc_kind, time.monotonic()-began)
+            elif isinstance(error,urllib3.exceptions.ReadTimeoutError) and self.command=='GET' and headers_sent:
+                LOGGER.info('idle_event_stream_closed seconds=%.3f',time.monotonic()-began)
+            else:
+                LOGGER.warning('relay_failed=%s rpc_kind=%s headers_sent=%s events=%s seconds=%.3f (details omitted)',
+                               type(error).__name__,rpc_kind,headers_sent,event_count,time.monotonic()-began)
             self.close_connection = True
             if not headers_sent:
                 self.send_error(502, 'Upstream relay failed')
@@ -116,13 +183,36 @@ class Proxy(http.server.BaseHTTPRequestHandler):
                     response.close()
                 response.release_conn()
 
-    do_GET = do_POST = do_DELETE = do_PUT = do_OPTIONS = do_HEAD = _relay
+    do_GET = do_POST = do_DELETE = do_OPTIONS = do_HEAD = do_PUT = do_PATCH = _relay
 
     def log_message(self, *args):
         pass
 
 
+def main():
+    try:
+        config, _, parsed = load_settings()
+    except (OSError, ValueError):
+        raise SystemExit('Invalid configuration / Gemini URL. See 02_配置文件/配置填写说明.md; credentials omitted.')
+    (ROOT / '运行日志').mkdir(exist_ok=True)
+    handler = RotatingFileHandler(ROOT / '运行日志/proxy.log', maxBytes=1024 * 1024, backupCount=2, encoding='utf-8')
+    handler.setFormatter(logging.Formatter('[%(asctime)s] %(message)s'))
+    LOGGER.addHandler(handler)
+    LOGGER.setLevel(logging.INFO)
+    upstream = urllib3.HTTPConnectionPool(
+        '127.0.0.1', port=config['bridge_port'], maxsize=16, retries=False,
+        timeout=urllib3.Timeout(connect=5, read=330),
+    )
+    with http.server.ThreadingHTTPServer(('127.0.0.1', config['proxy_port']), Proxy) as server:
+        server.endpoint_path = parsed.path
+        server.public_origin = f'{parsed.scheme}://{parsed.netloc}'
+        server.upstream = upstream
+        LOGGER.info('proxy_started urllib3=%s', urllib3.__version__)
+        try:
+            server.serve_forever()
+        finally:
+            upstream.close()
+
+
 if __name__ == '__main__':
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', CONFIG['proxy_port']), Proxy)
-    log(f"=== proxy port={CONFIG['proxy_port']}; bridge={CONFIG['bridge_port']}; urllib3={urllib3.__version__} ===")
-    server.serve_forever()
+    main()
